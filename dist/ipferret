@@ -1,0 +1,610 @@
+#!/usr/bin/env node
+// Standalone single-file build of ipferret-cli v1.0.0 (https://ipferret.com/cli)
+
+/**
+ * Offline CIDR, subnet splitting, and tunnel MTU/MSS calculators for IPFerret CLI.
+ * Zero external dependencies; supports both IPv4 (32-bit) and IPv6 (128-bit) via BigInt.
+ */
+
+const IPV4_BITS = 32n;
+const IPV6_BITS = 128n;
+
+const LINK_MTUS = {
+  ethernet: { label: 'Ethernet (Standard)', bytes: 1500 },
+  pppoe: { label: 'PPPoE (DSL / Fiber)', bytes: 1492 },
+  lte: { label: 'Cellular (LTE / 5G)', bytes: 1428 },
+  jumbo: { label: 'Jumbo Frames', bytes: 9000 },
+};
+
+const TUNNEL_OVERHEADS = {
+  none: { label: 'No Tunnel (Direct)', bytes: 0, note: 'Raw link MTU with no tunnel encapsulation' },
+  wireguard: { label: 'WireGuard over IPv4', bytes: 60, note: '20B IPv4 + 8B UDP + 32B WireGuard header/auth tag' },
+  'wireguard-v6': { label: 'WireGuard over IPv6', bytes: 80, note: '40B IPv6 + 8B UDP + 32B WireGuard header/auth tag' },
+  tailscale: { label: 'Tailscale (Direct WireGuard)', bytes: 80, note: 'Conservative dual-stack WireGuard overhead (1280 floor also common)' },
+  'openvpn-udp': { label: 'OpenVPN (UDP, AES-GCM)', bytes: 69, note: '20B IPv4 + 8B UDP + ~41B OpenVPN data/AEAD framing' },
+  'ipsec-natt': { label: 'IPsec IKEv2 (ESP + NAT-T)', bytes: 73, note: '20B IPv4 + 8B UDP NAT-T + ~45B ESP/IV/ICV/padding' },
+  gre: { label: 'GRE over IPv4', bytes: 24, note: '20B outer IPv4 + 4B GRE header' },
+  vxlan: { label: 'VXLAN over IPv4', bytes: 50, note: '20B outer IPv4 + 8B UDP + 8B VXLAN + 14B inner Ethernet' },
+};
+
+function parseIpv4(ip) {
+  const parts = String(ip).trim().split('.');
+  if (parts.length !== 4) throw new Error(`Invalid IPv4 address: ${ip}`);
+  let value = 0n;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) throw new Error(`Invalid IPv4 octet in: ${ip}`);
+    const n = Number(part);
+    if (n < 0 || n > 255) throw new Error(`IPv4 octet out of range in: ${ip}`);
+    value = (value << 8n) | BigInt(n);
+  }
+  return value;
+}
+
+function formatIpv4(num) {
+  const parts = [];
+  for (let shift = 24n; shift >= 0n; shift -= 8n) {
+    parts.push(String(Number((num >> shift) & 0xffn)));
+  }
+  return parts.join('.');
+}
+
+function parseIpv6(ip) {
+  const raw = String(ip).trim().toLowerCase();
+  if (!raw || raw.split('::').length > 2) {
+    throw new Error(`Invalid IPv6 address: ${ip}`);
+  }
+  const [leftRaw, rightRaw] = raw.split('::');
+  const left = leftRaw ? leftRaw.split(':') : [];
+  const right = rightRaw !== undefined ? (rightRaw ? rightRaw.split(':') : []) : null;
+
+  // Support trailing IPv4-mapped quad e.g. ::ffff:192.0.2.128
+  const expandGroups = (groups) => {
+    const out = [];
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (g.includes('.')) {
+        const v4 = parseIpv4(g);
+        out.push(((v4 >> 16n) & 0xffffn).toString(16));
+        out.push((v4 & 0xffffn).toString(16));
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(g)) throw new Error(`Invalid IPv6 hextet "${g}" in: ${ip}`);
+        out.push(g);
+      }
+    }
+    return out;
+  };
+
+  const leftGroups = expandGroups(left);
+  let full;
+  if (right !== null) {
+    const rightGroups = expandGroups(right);
+    const missing = 8 - (leftGroups.length + rightGroups.length);
+    if (missing < 1) throw new Error(`Invalid compressed IPv6 address: ${ip}`);
+    full = [...leftGroups, ...Array(missing).fill('0'), ...rightGroups];
+  } else {
+    if (leftGroups.length !== 8) throw new Error(`Invalid IPv6 address (expected 8 hextets): ${ip}`);
+    full = leftGroups;
+  }
+
+  let value = 0n;
+  for (const g of full) {
+    value = (value << 16n) | BigInt(parseInt(g, 16));
+  }
+  return value;
+}
+
+function formatIpv6(num) {
+  const groups = [];
+  for (let shift = 112n; shift >= 0n; shift -= 16n) {
+    groups.push(Number((num >> shift) & 0xffffn).toString(16));
+  }
+  // RFC 5952 longest zero-run compression
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === '0') {
+      if (curStart === -1) curStart = i;
+      curLen++;
+      if (curLen > bestLen && curLen >= 2) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestStart === -1) return groups.join(':');
+  const head = groups.slice(0, bestStart).join(':');
+  const tail = groups.slice(bestStart + bestLen).join(':');
+  if (!head && !tail) return '::';
+  if (!head) return `::${tail}`;
+  if (!tail) return `${head}::`;
+  return `${head}::${tail}`;
+}
+
+function calculateCidr(cidrInput) {
+  const raw = String(cidrInput).trim();
+  const slashIdx = raw.indexOf('/');
+  if (slashIdx === -1) throw new Error(`Expected CIDR notation like 10.0.0.0/16 or 2001:db8::/48, got: ${cidrInput}`);
+  const addrStr = raw.slice(0, slashIdx).trim();
+  const prefixStr = raw.slice(slashIdx + 1).trim();
+  if (!/^\d+$/.test(prefixStr)) throw new Error(`Invalid prefix length in CIDR: ${cidrInput}`);
+
+  const isV6 = addrStr.includes(':');
+  const totalBits = isV6 ? IPV6_BITS : IPV4_BITS;
+  const prefix = BigInt(prefixStr);
+  if (prefix < 0n || prefix > totalBits) {
+    throw new Error(`Prefix /${prefixStr} out of range for ${isV6 ? 'IPv6' : 'IPv4'}`);
+  }
+
+  const parsed = isV6 ? parseIpv6(addrStr) : parseIpv4(addrStr);
+  const hostBits = totalBits - prefix;
+  const allOnes = (1n << totalBits) - 1n;
+  const mask = prefix === 0n ? 0n : (allOnes << hostBits) & allOnes;
+  const network = parsed & mask;
+  const last = network | (~mask & allOnes);
+  const totalAddresses = 1n << hostBits;
+  const fmt = isV6 ? formatIpv6 : formatIpv4;
+
+  if (isV6) {
+    return {
+      input: raw,
+      version: 'v6',
+      cidr: `${fmt(network)}/${prefix}`,
+      networkAddress: fmt(network),
+      lastAddress: fmt(last),
+      prefixLength: Number(prefix),
+      totalAddresses: totalAddresses.toString(),
+      usableStandard: totalAddresses.toString(),
+      usableAwsVpc: totalAddresses > 5n ? (totalAddresses - 5n).toString() : '0',
+    };
+  }
+
+  let firstUsable = network;
+  let lastUsable = last;
+  let usableStandard = 0n;
+  if (prefix === 32n) {
+    usableStandard = 1n;
+  } else if (prefix === 31n) {
+    usableStandard = 2n; // RFC 3021 point-to-point
+  } else {
+    firstUsable = network + 1n;
+    lastUsable = last - 1n;
+    usableStandard = totalAddresses - 2n;
+  }
+  const usableAws = totalAddresses > 5n ? totalAddresses - 5n : 0n;
+
+  return {
+    input: raw,
+    version: 'v4',
+    cidr: `${fmt(network)}/${prefix}`,
+    networkAddress: fmt(network),
+    broadcastAddress: fmt(last),
+    netmask: fmt(mask),
+    wildcardMask: fmt(~mask & allOnes),
+    firstUsable: fmt(firstUsable),
+    lastUsable: fmt(lastUsable),
+    prefixLength: Number(prefix),
+    totalAddresses: totalAddresses.toString(),
+    usableStandard: usableStandard.toString(),
+    usableAwsVpc: usableAws.toString(),
+  };
+}
+
+function splitCidr(cidrInput, targetPrefixInput) {
+  const base = calculateCidr(cidrInput);
+  const isV6 = base.version === 'v6';
+  const totalBits = isV6 ? 128 : 32;
+  const targetPrefix = Number(targetPrefixInput);
+  if (!Number.isInteger(targetPrefix) || targetPrefix <= base.prefixLength || targetPrefix > totalBits) {
+    throw new Error(`Target split prefix /${targetPrefixInput} must be greater than /${base.prefixLength} and <= /${totalBits}`);
+  }
+  const delta = targetPrefix - base.prefixLength;
+  if (delta > 10) {
+    throw new Error(`Refusing to generate >1024 subnets in terminal output (requested 2^${delta})`);
+  }
+  const count = 1 << delta;
+  const step = 1n << BigInt(totalBits - targetPrefix);
+  const start = isV6 ? parseIpv6(base.networkAddress) : parseIpv4(base.networkAddress);
+  const fmt = isV6 ? formatIpv6 : formatIpv4;
+  const subnets = [];
+  for (let i = 0; i < count; i++) {
+    const net = start + BigInt(i) * step;
+    subnets.push(calculateCidr(`${fmt(net)}/${targetPrefix}`));
+  }
+  return { base: base.cidr, targetPrefix, count, subnets };
+}
+
+function calculateMtu({ link = 'ethernet', tunnel = 'wireguard' } = {}) {
+  let linkMtu;
+  let linkLabel;
+  if (typeof link === 'number' || /^\d+$/.test(String(link))) {
+    linkMtu = Number(link);
+    linkLabel = `Custom Link (${linkMtu} B)`;
+  } else {
+    const preset = LINK_MTUS[String(link).toLowerCase()];
+    if (!preset) {
+      throw new Error(`Unknown link preset "${link}". Choose: ${Object.keys(LINK_MTUS).join(', ')} or byte value.`);
+    }
+    linkMtu = preset.bytes;
+    linkLabel = preset.label;
+  }
+  if (linkMtu < 576 || linkMtu > 9216) {
+    throw new Error(`Link MTU ${linkMtu} out of realistic IPv4/IPv6 bounds (576..9216)`);
+  }
+
+  const tunKey = String(tunnel).toLowerCase();
+  const tun = TUNNEL_OVERHEADS[tunKey];
+  if (!tun) {
+    throw new Error(`Unknown tunnel "${tunnel}". Choose: ${Object.keys(TUNNEL_OVERHEADS).join(', ')}`);
+  }
+
+  const recommendedMtu = linkMtu - tun.bytes;
+  const ipv4TcpMss = recommendedMtu - 40;
+  const ipv6TcpMss = recommendedMtu - 60;
+  const maxPingPayloadIpv4 = recommendedMtu - 28; // 20B IPv4 + 8B ICMP
+
+  return {
+    link: linkLabel,
+    linkMtu,
+    tunnel: tun.label,
+    tunnelOverheadBytes: tun.bytes,
+    overheadBreakdown: tun.note,
+    recommendedMtu,
+    ipv4TcpMss,
+    ipv6TcpMss,
+    maxPingPayloadIpv4,
+    commands: {
+      macos: `ping -D -s ${maxPingPayloadIpv4} -c 3 1.1.1.1`,
+      linux: `ping -M do -s ${maxPingPayloadIpv4} -c 3 1.1.1.1`,
+      windows: `ping -f -l ${maxPingPayloadIpv4} -n 3 1.1.1.1`,
+      wireguardConfig: tunKey.startsWith('wireguard') || tunKey === 'tailscale' ? `MTU = ${recommendedMtu}` : null,
+    },
+  };
+}
+
+/**
+ * Zero-dependency HTTP client for the public IPFerret API (https://ipferret.com).
+ * Supports overriding base URL via IPFERRET_BASE_URL for self-hosted deployments.
+ */
+
+const DEFAULT_BASE_URL = 'https://ipferret.com';
+const USER_AGENT = 'ipferret-cli/1.0.0 (+https://ipferret.com/cli)';
+
+function resolveBaseUrl(baseUrl) {
+  return String(baseUrl || process.env.IPFERRET_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
+}
+
+async function requestJson(url, { method = 'GET', body, timeoutMs = 10_000, fetchImpl = globalThis.fetch } = {}) {
+  const headers = {
+    accept: 'application/json',
+    'user-agent': USER_AGENT,
+  };
+  const init = {
+    method,
+    headers,
+    signal: AbortSignal.timeout(timeoutMs),
+  };
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  const res = await fetchImpl(url, init);
+  const text = await res.text();
+  let parsed = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    // Non-JSON error body
+  }
+  if (!res.ok) {
+    const detail = parsed?.error || parsed?.message || text.slice(0, 180) || res.statusText;
+    throw new Error(`IPFerret API HTTP ${res.status}: ${detail}`);
+  }
+  if (parsed === null) {
+    throw new Error(`Unexpected non-JSON response from ${url}`);
+  }
+  return parsed;
+}
+
+async function fetchMyIp(opts = {}) {
+  const base = resolveBaseUrl(opts.baseUrl);
+  return requestJson(`${base}/json`, opts);
+}
+
+async function fetchLookup(ipsInput, opts = {}) {
+  const base = resolveBaseUrl(opts.baseUrl);
+  const ips = Array.isArray(ipsInput) ? ipsInput.map((s) => String(s).trim()).filter(Boolean) : [String(ipsInput).trim()];
+  if (ips.length === 0) throw new Error('Provide at least one IPv4 or IPv6 address.');
+  if (ips.length > 100) throw new Error('Batch lookup supports up to 100 IP addresses per request.');
+  if (ips.length === 1) {
+    return requestJson(`${base}/api/lookup/${encodeURIComponent(ips[0])}`, opts);
+  }
+  return requestJson(`${base}/api/lookup`, { ...opts, method: 'POST', body: { ips } });
+}
+
+async function fetchDns(name, type = 'A', opts = {}) {
+  const base = resolveBaseUrl(opts.baseUrl);
+  const cleanName = String(name || '').trim();
+  const cleanType = String(type || 'A').trim().toUpperCase();
+  if (!cleanName) throw new Error('Provide a domain name to resolve (e.g. ipferret dns cloudflare.com MX).');
+  const qs = new URLSearchParams({ name: cleanName, type: cleanType });
+  return requestJson(`${base}/api/dns?${qs.toString()}`, opts);
+}
+
+async function fetchWhois(ip, opts = {}) {
+  const base = resolveBaseUrl(opts.baseUrl);
+  const cleanIp = String(ip || '').trim();
+  if (!cleanIp) throw new Error('Provide an IPv4 or IPv6 address for RDAP WHOIS lookup.');
+  return requestJson(`${base}/api/whois/${encodeURIComponent(cleanIp)}`, opts);
+}
+
+async function fetchHeaders(opts = {}) {
+  const base = resolveBaseUrl(opts.baseUrl);
+  return requestJson(`${base}/api/headers`, opts);
+}
+
+
+const VERSION = '1.0.0';
+
+function makeStyler(enabled) {
+  const wrap = (code) => (s) => (enabled ? `\x1b[${code}m${s}\x1b[0m` : String(s));
+  return {
+    bold: wrap('1'),
+    cyan: wrap('36'),
+    green: wrap('32'),
+    yellow: wrap('33'),
+    dim: wrap('2'),
+    red: wrap('31'),
+  };
+}
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {
+    json: false,
+    plain: false,
+    noColor: Boolean(process.env.NO_COLOR),
+    help: false,
+    version: false,
+    split: null,
+    link: 'ethernet',
+    tunnel: 'wireguard',
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--json' || a === '-j') flags.json = true;
+    else if (a === '--plain' || a === '-p') flags.plain = true;
+    else if (a === '--no-color') flags.noColor = true;
+    else if (a === '--help' || a === '-h') flags.help = true;
+    else if (a === '--version' || a === '-v') flags.version = true;
+    else if (a === '--split' && argv[i + 1]) flags.split = argv[++i];
+    else if (a.startsWith('--split=')) flags.split = a.slice('--split='.length);
+    else if (a === '--link' && argv[i + 1]) flags.link = argv[++i];
+    else if (a.startsWith('--link=')) flags.link = a.slice('--link='.length);
+    else if (a === '--tunnel' && argv[i + 1]) flags.tunnel = argv[++i];
+    else if (a.startsWith('--tunnel=')) flags.tunnel = a.slice('--tunnel='.length);
+    else positional.push(a);
+  }
+
+  return { command: positional[0] || 'ip', args: positional.slice(1), flags };
+}
+
+function renderHelp(c) {
+  return [
+    `${c.bold(c.cyan('IPFerret CLI'))} ${c.dim(`v${VERSION}`)} — Sniff out IPs, DNS, RDAP, subnets & MTU from your terminal`,
+    `${c.dim('Web toolkit & docs: https://ipferret.com/cli')}`,
+    '',
+    c.bold('Usage:'),
+    '  npx github:liquidmonks/ipferret-cli [command] [options]',
+    '',
+    c.bold('Commands:'),
+    '  ip                         Show your public IPv4/IPv6, ASN, ISP, and approximate geo (default)',
+    '  lookup <ip...>             Look up 1 to 100 IPv4/IPv6 addresses (ASN, geo, cloud provider)',
+    '  dns <domain> [type]        Resolve A, AAAA, MX, TXT, NS, CNAME, SOA, CAA, PTR, SRV over DoH',
+    '  whois <ip>                 Live cross-RIR RDAP registration & abuse contact lookup',
+    '  headers                    Inspect outbound HTTP headers seen by remote servers',
+    '  cidr <cidr> [--split N]    Offline IPv4/IPv6 subnet calculator & visual CIDR splitter',
+    '  mtu [--link L --tunnel T]  Offline VPN/tunnel MTU, TCP MSS & DF-ping payload calculator',
+    '',
+    c.bold('Options:'),
+    '  -j, --json                 Emit raw JSON for jq / scripts',
+    '  -p, --plain                Emit bare IP address only (for `ip` command)',
+    '      --split <prefix>       Split CIDR block into /<prefix> child subnets (with `cidr`)',
+    `      --link <preset|bytes>  ${Object.keys(LINK_MTUS).join(' | ')} | <bytes> (default: ethernet)`,
+    `      --tunnel <preset>      ${Object.keys(TUNNEL_OVERHEADS).join(' | ')} (default: wireguard)`,
+    '      --no-color             Disable ANSI colors',
+    '  -h, --help                 Show this help message',
+    '  -v, --version              Print CLI version',
+    '',
+    c.bold('Examples:'),
+    '  npx github:liquidmonks/ipferret-cli',
+    '  npx github:liquidmonks/ipferret-cli lookup 1.1.1.1 8.8.8.8',
+    '  npx github:liquidmonks/ipferret-cli dns cloudflare.com MX',
+    '  npx github:liquidmonks/ipferret-cli cidr 10.0.0.0/16 --split 18',
+    '  npx github:liquidmonks/ipferret-cli mtu --link pppoe --tunnel wireguard',
+  ].join('\n');
+}
+
+function formatLocation(geo) {
+  if (!geo) return '—';
+  return [geo.city, geo.region, geo.countryCode].filter(Boolean).join(', ') || '—';
+}
+
+function renderIpRecord(rec, c) {
+  const lines = [
+    `${c.bold('Public IP')}   ${c.green(rec.ip)} ${c.dim(`(${rec.version || 'ip'})`)}`,
+    `${c.bold('ASN / ISP')}   ${rec.asn ? `${c.cyan(rec.asn.asn)} · ${rec.asn.name}` : '—'}`,
+    `${c.bold('Location')}    ${formatLocation(rec.geo)}${rec.geo?.timezone ? c.dim(` (${rec.geo.timezone})`) : ''}`,
+  ];
+  if (rec.cloud?.name) {
+    lines.push(`${c.bold('Cloud/CDN')}   ${c.yellow(rec.cloud.name)} ${c.dim(`(${rec.cloud.type})`)}`);
+  }
+  if (rec.hostname) {
+    lines.push(`${c.bold('Hostname')}    ${rec.hostname}`);
+  }
+  return lines.join('\n');
+}
+
+async function runCli(argv = process.argv.slice(2), io = { out: console.log, err: console.error, isTTY: process.stdout.isTTY }) {
+  const { command, args, flags } = parseArgs(argv);
+  const c = makeStyler(Boolean(io.isTTY) && !flags.noColor && !flags.json && !flags.plain);
+
+  if (flags.version) {
+    io.out(VERSION);
+    return 0;
+  }
+  if (flags.help || command === 'help') {
+    io.out(renderHelp(c));
+    return 0;
+  }
+
+  try {
+    if (command === 'ip') {
+      const data = await fetchMyIp();
+      if (flags.json) io.out(JSON.stringify(data, null, 2));
+      else if (flags.plain) io.out(data.ip);
+      else io.out(renderIpRecord(data, c));
+      return 0;
+    }
+
+    if (command === 'lookup') {
+      const data = await fetchLookup(args);
+      if (flags.json) {
+        io.out(JSON.stringify(data, null, 2));
+        return 0;
+      }
+      const list = Array.isArray(data.results) ? data.results : [data];
+      io.out(list.map((r) => renderIpRecord(r, c)).join(`\n${c.dim('─'.repeat(48))}\n`));
+      return 0;
+    }
+
+    if (command === 'dns') {
+      const [domain, type = 'A'] = args;
+      const data = await fetchDns(domain, type);
+      if (flags.json) {
+        io.out(JSON.stringify(data, null, 2));
+        return 0;
+      }
+      io.out(`${c.bold(data.question?.name || domain)} ${c.cyan(data.question?.type || type)} · ${c.green(data.statusText || `status ${data.status}`)} ${c.dim(`(${data.elapsedMs ?? '?'} ms)`)}`);
+      const answers = data.answers || [];
+      if (answers.length === 0) {
+        io.out(c.dim('  (no answer records)'));
+      } else {
+        for (const ans of answers) {
+          io.out(`  ${c.cyan(String(ans.type).padEnd(6))} ${c.dim(`TTL ${String(ans.ttl).padEnd(6)}`)} ${ans.data}`);
+        }
+      }
+      return 0;
+    }
+
+    if (command === 'whois' || command === 'rdap') {
+      const data = await fetchWhois(args[0]);
+      if (flags.json) {
+        io.out(JSON.stringify(data, null, 2));
+        return 0;
+      }
+      io.out([
+        `${c.bold('Handle')}      ${c.cyan(data.handle || '—')}`,
+        `${c.bold('Name')}        ${data.name || '—'}`,
+        `${c.bold('CIDRs')}       ${(data.cidrs || []).join(', ') || '—'}`,
+        `${c.bold('Country')}     ${data.country || '—'}`,
+        `${c.bold('Registrant')}  ${data.registrant?.name || data.registrant?.handle || '—'}`,
+        `${c.bold('Abuse')}       ${data.abuse?.email || '—'}`,
+      ].join('\n'));
+      return 0;
+    }
+
+    if (command === 'headers') {
+      const data = await fetchHeaders();
+      if (flags.json) {
+        io.out(JSON.stringify(data, null, 2));
+        return 0;
+      }
+      io.out(`${c.bold('Visible IP')}  ${c.green(data.ip)}`);
+      for (const [k, v] of Object.entries(data.all || {})) {
+        io.out(`  ${c.cyan(k.padEnd(22))} ${v}`);
+      }
+      return 0;
+    }
+
+    if (command === 'cidr' || command === 'subnet') {
+      if (!args[0]) throw new Error('Provide a CIDR block (e.g. ipferret cidr 10.0.0.0/16 --split 18).');
+      if (flags.split !== null) {
+        const res = splitCidr(args[0], flags.split);
+        if (flags.json) {
+          io.out(JSON.stringify(res, null, 2));
+          return 0;
+        }
+        io.out(`${c.bold('Split')} ${c.cyan(res.base)} → ${c.green(`${res.count} × /${res.targetPrefix}`)} subnets:`);
+        for (const s of res.subnets) {
+          const range = s.version === 'v4' ? `${s.firstUsable} – ${s.lastUsable}` : `${s.networkAddress} .. ${s.lastAddress}`;
+          io.out(`  ${c.cyan(s.cidr.padEnd(20))} ${range.padEnd(33)} ${c.dim(`usable: ${s.usableStandard} (AWS VPC: ${s.usableAwsVpc})`)}`);
+        }
+        return 0;
+      }
+      const res = calculateCidr(args[0]);
+      if (flags.json) {
+        io.out(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      const rows = [
+        `${c.bold('CIDR')}            ${c.cyan(res.cidr)}`,
+        `${c.bold('Network')}         ${res.networkAddress}`,
+      ];
+      if (res.version === 'v4') {
+        rows.push(
+          `${c.bold('Broadcast')}       ${res.broadcastAddress}`,
+          `${c.bold('Netmask')}         ${res.netmask} ${c.dim(`(wildcard ${res.wildcardMask})`)}`,
+          `${c.bold('Usable Range')}    ${res.firstUsable} – ${res.lastUsable}`,
+        );
+      } else {
+        rows.push(`${c.bold('Last Address')}    ${res.lastAddress}`);
+      }
+      rows.push(
+        `${c.bold('Total Hosts')}     ${res.totalAddresses}`,
+        `${c.bold('Usable Hosts')}    ${c.green(res.usableStandard)} ${c.dim(`(AWS VPC usable: ${res.usableAwsVpc})`)}`,
+      );
+      io.out(rows.join('\n'));
+      return 0;
+    }
+
+    if (command === 'mtu') {
+      const res = calculateMtu({ link: flags.link, tunnel: flags.tunnel });
+      if (flags.json) {
+        io.out(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      io.out([
+        `${c.bold('Physical Link')}   ${res.link} (${res.linkMtu} B)`,
+        `${c.bold('Tunnel')}          ${res.tunnel} (-${res.tunnelOverheadBytes} B · ${c.dim(res.overheadBreakdown)})`,
+        `${c.bold('Safe Tunnel MTU')} ${c.green(`${res.recommendedMtu}`)} ${res.commands.wireguardConfig ? c.dim(`[${res.commands.wireguardConfig}]`) : ''}`,
+        `${c.bold('Safe TCP MSS')}    ${res.ipv4TcpMss} B (IPv4) · ${res.ipv6TcpMss} B (IPv6)`,
+        `${c.bold('Max DF Payload')}  ${res.maxPingPayloadIpv4} B`,
+        `  ${c.cyan('macOS')}    ${res.commands.macos}`,
+        `  ${c.cyan('Linux')}    ${res.commands.linux}`,
+        `  ${c.cyan('Windows')}  ${res.commands.windows}`,
+      ].join('\n'));
+      return 0;
+    }
+
+    // Convenience: if user runs `ipferret 1.1.1.1` directly, treat as lookup or cidr
+    if (command.includes('/')) {
+      return runCli(['cidr', command, ...args], io);
+    }
+    if (/^[0-9a-fA-F:.]+$/.test(command) && (command.includes('.') || command.includes(':'))) {
+      return runCli(['lookup', command, ...args], io);
+    }
+
+    throw new Error(`Unknown command "${command}". Run with --help for usage.`);
+  } catch (err) {
+    io.err(`${c.red('Error:')} ${err.message || err}`);
+    return 1;
+  }
+}
+
+runCli().then((code) => { process.exitCode = code; });
