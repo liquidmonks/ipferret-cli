@@ -1,0 +1,54 @@
+{
+  "name": "ipferret",
+  "version": "1.0.0",
+  "description": "Zero-dependency CLI for public IP, ASN/Geo, DNS-over-HTTPS, RDAP WHOIS, CIDR subnet splitting, and WireGuard/VPN MTU checks — powered by IPFerret.com",
+  "type": "module",
+  "bin": {
+    "ipferret": "./bin/ipferret.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./math": "./src/network-math.mjs",
+    "./client": "./src/client.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "start": "node ./bin/ipferret.mjs"
+  },
+  "keywords": [
+    "ip",
+    "ip-lookup",
+    "what-is-my-ip",
+    "asn",
+    "cidr",
+    "subnet-calculator",
+    "dns",
+    "doh",
+    "whois",
+    "rdap",
+    "mtu",
+    "wireguard",
+    "networking",
+    "cli",
+    "ipferret"
+  ],
+  "author": "Liquid Monks <dev@liquidmonks.com> (https://ipferret.com)",
+  "license": "MIT",
+  "homepage": "https://ipferret.com/cli",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/liquidmonks/ipferret-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/liquidmonks/ipferret-cli/issues"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
