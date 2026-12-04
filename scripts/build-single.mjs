@@ -5,10 +5,12 @@ const client = fs.readFileSync('src/client.mjs', 'utf8').replace(/^export /gm, '
 const cli = fs
   .readFileSync('bin/ipferret.mjs', 'utf8')
   .replace(/^#!\/usr\/bin\/env node\n/, '')
+  .replace(/^import fs from 'node:fs';\n/, '')
+  .replace(/^import \{ fileURLToPath \} from 'node:url';\n/, '')
   .replace(/import\s+\{[\s\S]*?\}\s+from\s+'..\/src\/client\.mjs';\n/, '')
   .replace(/import\s+\{[\s\S]*?\}\s+from\s+'..\/src\/network-math\.mjs';\n/, '')
   .replace(
-    /const isDirectRun[\s\S]*$/,
+    /let isDirectRun = false;[\s\S]*$/,
     `runCli().then((code) => { process.exitCode = code; });\n`,
   )
   .replace(/^export /gm, '');

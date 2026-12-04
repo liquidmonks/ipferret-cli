@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   fetchDns,
   fetchHeaders,
@@ -273,7 +275,12 @@ export async function runCli(argv = process.argv.slice(2), io = { out: console.l
   }
 }
 
-const isDirectRun = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').pop());
+let isDirectRun = false;
+try {
+  isDirectRun = Boolean(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+} catch {
+  isDirectRun = false;
+}
 if (isDirectRun) {
   runCli().then((code) => {
     process.exitCode = code;
