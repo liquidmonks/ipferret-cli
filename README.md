@@ -8,37 +8,43 @@ Fast, **zero-dependency** terminal CLI for inspecting public IPs, ASN & geolocat
 
 ---
 
-## Quick Start (Zero Install)
+## Quick Start
 
-Run directly with `npx`:
+Install the standalone **22 KB single-file executable** (requires Node.js 18+, zero dependencies):
+
+```bash
+curl -fsSL https://github.com/liquidmonks/ipferret-cli/releases/latest/download/ipferret -o ~/.local/bin/ipferret && chmod +x ~/.local/bin/ipferret
+```
+
+*(Or run ephemeral via `npx --allow-git=all --yes github:liquidmonks/ipferret-cli ...` on npm 12+.)*
 
 ```bash
 # Sniff out your public IPv4/IPv6, ASN, ISP, and approximate location
-npx github:liquidmonks/ipferret-cli
+ipferret
 
 # Bare IP only (handy for shell scripts, firewall rules, and CI logs)
-npx github:liquidmonks/ipferret-cli ip --plain
+ipferret ip --plain
 
 # Batch IP + ASN + Cloud provider lookup (1 to 100 IPs)
-npx github:liquidmonks/ipferret-cli lookup 1.1.1.1 8.8.8.8 2606:4700:4700::1111
+ipferret lookup 1.1.1.1 8.8.8.8 2606:4700:4700::1111
 
 # DNS-over-HTTPS lookup (A, AAAA, MX, TXT, NS, CNAME, SOA, CAA, PTR, SRV)
-npx github:liquidmonks/ipferret-cli dns cloudflare.com MX
+ipferret dns cloudflare.com MX
 
 # Live cross-RIR RDAP registration & abuse contact lookup
-npx github:liquidmonks/ipferret-cli whois 1.1.1.1
+ipferret whois 1.1.1.1
 
 # Offline CIDR calculator & VPC subnet splitter (IPv4 + IPv6)
-npx github:liquidmonks/ipferret-cli cidr 10.20.0.0/16 --split 18
+ipferret cidr 10.20.0.0/16 --split 18
 
 # Offline WireGuard / PPPoE / OpenVPN / Tailscale MTU & MSS calculator
-npx github:liquidmonks/ipferret-cli mtu --link pppoe --tunnel wireguard
+ipferret mtu --link pppoe --tunnel wireguard
 ```
 
 Every command supports `--json` (`-j`) for piping straight into `jq`:
 
 ```bash
-npx github:liquidmonks/ipferret-cli lookup 8.8.8.8 --json | jq '.asn'
+ipferret lookup 8.8.8.8 --json | jq '.asn'
 ```
 
 ---
