@@ -17,9 +17,9 @@ export const TUNNEL_OVERHEADS = {
   none: { label: 'No Tunnel (Direct)', bytes: 0, note: 'Raw link MTU with no tunnel encapsulation' },
   wireguard: { label: 'WireGuard over IPv4', bytes: 60, note: '20B IPv4 + 8B UDP + 32B WireGuard header/auth tag' },
   'wireguard-v6': { label: 'WireGuard over IPv6', bytes: 80, note: '40B IPv6 + 8B UDP + 32B WireGuard header/auth tag' },
-  tailscale: { label: 'Tailscale (Direct WireGuard)', bytes: 80, note: 'Conservative dual-stack WireGuard overhead (1280 floor also common)' },
-  'openvpn-udp': { label: 'OpenVPN (UDP, AES-GCM)', bytes: 69, note: '20B IPv4 + 8B UDP + ~41B OpenVPN data/AEAD framing' },
-  'ipsec-natt': { label: 'IPsec IKEv2 (ESP + NAT-T)', bytes: 73, note: '20B IPv4 + 8B UDP NAT-T + ~45B ESP/IV/ICV/padding' },
+  tailscale: { label: 'Tailscale (Direct WireGuard)', bytes: 60, fixedMtu: 1280, note: 'WireGuard over IPv4 is 60B, but Tailscale pins tailscale0 to 1280 (the IPv6 minimum) on every path' },
+  'openvpn-udp': { label: 'OpenVPN (UDP, AES-GCM)', bytes: 52, note: '20B IPv4 + 8B UDP + 4B opcode/peer-id + 4B packet ID + 16B AES-GCM tag (CBC+HMAC adds roughly 20-40B more)' },
+  'ipsec-natt': { label: 'IPsec IKEv2 (ESP + NAT-T)', bytes: 65, note: '20B IPv4 + 8B UDP NAT-T + 8B ESP + 8B GCM IV + up to 3B pad + 2B trailer + 16B ICV (worst-case padding)' },
   gre: { label: 'GRE over IPv4', bytes: 24, note: '20B outer IPv4 + 4B GRE header' },
   vxlan: { label: 'VXLAN over IPv4', bytes: 50, note: '20B outer IPv4 + 8B UDP + 8B VXLAN + 14B inner Ethernet' },
 };
@@ -239,7 +239,8 @@ export function calculateMtu({ link = 'ethernet', tunnel = 'wireguard' } = {}) {
     throw new Error(`Unknown tunnel "${tunnel}". Choose: ${Object.keys(TUNNEL_OVERHEADS).join(', ')}`);
   }
 
-  const recommendedMtu = linkMtu - tun.bytes;
+  const pathMtu = linkMtu - tun.bytes;
+  const recommendedMtu = tun.fixedMtu ? Math.min(tun.fixedMtu, pathMtu) : pathMtu;
   const ipv4TcpMss = recommendedMtu - 40;
   const ipv6TcpMss = recommendedMtu - 60;
   const maxPingPayloadIpv4 = recommendedMtu - 28; // 20B IPv4 + 8B ICMP

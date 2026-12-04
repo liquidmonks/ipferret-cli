@@ -69,3 +69,10 @@ test('CLI offline commands and live IPFerret API integration succeed', async () 
   assert.equal(liveJson.ip, '8.8.8.8');
   assert.equal(liveJson.asn?.asn, 'AS15169');
 });
+
+test('calculateMtu matches the web calculator for OpenVPN, IPsec and Tailscale', () => {
+  assert.equal(calculateMtu({ link: 'ethernet', tunnel: 'openvpn-udp' }).recommendedMtu, 1448);
+  assert.equal(calculateMtu({ link: 'ethernet', tunnel: 'ipsec-natt' }).recommendedMtu, 1435);
+  assert.equal(calculateMtu({ link: 'ethernet', tunnel: 'tailscale' }).recommendedMtu, 1280);
+  assert.equal(calculateMtu({ link: 1300, tunnel: 'tailscale' }).recommendedMtu, 1240);
+});
