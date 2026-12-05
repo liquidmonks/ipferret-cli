@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test & Smoke (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [18, 20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Run unit & live API tests
+        run: npm test
+      - name: Rebuild standalone executable & verify clean bundle
+        run: |
+          npm run build
+          chmod +x ./dist/ipferret
+          ./dist/ipferret cidr 10.20.0.0/16 --split 18
+          ./dist/ipferret mtu --link pppoe --tunnel wireguard

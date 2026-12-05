@@ -1,5 +1,11 @@
 # IPFerret CLI (`ipferret`)
 
+[![CI](https://github.com/liquidmonks/ipferret-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/liquidmonks/ipferret-cli/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/liquidmonks/ipferret-cli?color=0ea5e9&label=release)](https://github.com/liquidmonks/ipferret-cli/releases/latest)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-10b981)](./package.json)
+[![Node](https://img.shields.io/badge/node-%3E%3D18-339933?logo=nodedotjs&logoColor=white)](./package.json)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+
 Fast, **zero-dependency** terminal CLI for inspecting public IPs, ASN & geolocation, DNS-over-HTTPS records, cross-RIR RDAP WHOIS, outbound HTTP headers, CIDR subnet splits, and WireGuard / PPPoE path MTU — powered by **[IPFerret.com](https://ipferret.com)**.
 
 - **Zero runtime dependencies** (pure Node.js 18+ ESM + native `fetch` & `BigInt`)
@@ -10,10 +16,10 @@ Fast, **zero-dependency** terminal CLI for inspecting public IPs, ASN & geolocat
 
 ## Quick Start
 
-Install the standalone **22 KB single-file executable** (requires Node.js 18+, zero dependencies):
+Install the standalone **22 KB single-file executable** from [GitHub Releases](https://github.com/liquidmonks/ipferret-cli/releases/latest) (requires Node.js 18+, zero dependencies):
 
 ```bash
-curl -fsSL https://github.com/liquidmonks/ipferret-cli/raw/main/dist/ipferret -o ~/.local/bin/ipferret && chmod +x ~/.local/bin/ipferret
+curl -fsSL https://github.com/liquidmonks/ipferret-cli/releases/latest/download/ipferret -o ~/.local/bin/ipferret && chmod +x ~/.local/bin/ipferret
 ```
 
 *(Or run ephemeral via `npx --allow-git=all --yes github:liquidmonks/ipferret-cli ...` on npm 12+.)*
@@ -39,6 +45,27 @@ ipferret cidr 10.20.0.0/16 --split 18
 
 # Offline WireGuard / PPPoE / OpenVPN / Tailscale MTU & MSS calculator
 ipferret mtu --link pppoe --tunnel wireguard
+```
+
+### Example Terminal Output
+
+```text
+$ ipferret cidr 10.20.0.0/16 --split 18
+Split 10.20.0.0/16 → 4 × /18 subnets:
+  10.20.0.0/18         10.20.0.1 – 10.20.63.254          usable: 16382 (AWS VPC: 16379)
+  10.20.64.0/18        10.20.64.1 – 10.20.127.254        usable: 16382 (AWS VPC: 16379)
+  10.20.128.0/18       10.20.128.1 – 10.20.191.254       usable: 16382 (AWS VPC: 16379)
+  10.20.192.0/18       10.20.192.1 – 10.20.255.254       usable: 16382 (AWS VPC: 16379)
+
+$ ipferret mtu --link pppoe --tunnel wireguard
+Physical Link   PPPoE (DSL / Fiber) (1492 B)
+Tunnel          WireGuard over IPv4 (-60 B · 20B IPv4 + 8B UDP + 32B WireGuard header/auth tag)
+Safe Tunnel MTU 1432 [MTU = 1432]
+Safe TCP MSS    1392 B (IPv4) · 1372 B (IPv6)
+Max DF Payload  1404 B
+  macOS    ping -D -s 1404 -c 3 1.1.1.1
+  Linux    ping -M do -s 1404 -c 3 1.1.1.1
+  Windows  ping -f -l 1404 -n 3 1.1.1.1
 ```
 
 Every command supports `--json` (`-j`) for piping straight into `jq`:
