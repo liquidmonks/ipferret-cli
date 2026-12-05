@@ -16,13 +16,14 @@ Fast, **zero-dependency** terminal CLI for inspecting public IPs, ASN & geolocat
 
 ## Quick Start
 
-Install the standalone **22 KB single-file executable** from [GitHub Releases](https://github.com/liquidmonks/ipferret-cli/releases/latest) (requires Node.js 18+, zero dependencies):
+Install the standalone **23 KB single-file executable** from [GitHub Releases](https://github.com/liquidmonks/ipferret-cli/releases/latest) (requires Node.js 18+, zero dependencies):
 
 ```bash
-curl -fsSL https://github.com/liquidmonks/ipferret-cli/releases/latest/download/ipferret -o ~/.local/bin/ipferret && chmod +x ~/.local/bin/ipferret
+curl -fsSL https://github.com/liquidmonks/ipferret-cli/releases/latest/download/ipferret \
+  -o ~/.local/bin/ipferret && chmod +x ~/.local/bin/ipferret
 ```
 
-*(Or run ephemeral via `npx --allow-git=all --yes github:liquidmonks/ipferret-cli ...` on npm 12+.)*
+*(Or clone and run directly from source: `git clone https://github.com/liquidmonks/ipferret-cli.git && node ipferret-cli/bin/ipferret.mjs`.)*
 
 ```bash
 # Sniff out your public IPv4/IPv6, ASN, ISP, and approximate location
